@@ -61,8 +61,11 @@
 - `kit-src/`：包的源文件（`run.sh`、`README.txt`）。
 - `handoff/gp1050-handoff-<日期>.zip`：交接包；`handoff/gp1050-handoff/` 是它解压后的样子。`handoff-src/` 是其中 `HANDOFF.md` 和 `README.txt` 的源文件，`tools/make-handoff.sh` 组这个包。
 - `THIRD-PARTY-NOTICES.md`、`licenses/`：仓库里第三方组件的许可声明。
+- `DOWNLOADS.md`：仓库里没有的每一样东西，从哪个公开地址下载，校验值是多少。
 
 ## 仓库里没有的
+
+每一样从哪个公开地址下载、校验值是多少，见 `DOWNLOADS.md`。2026-12-22 按那些地址逐条重新下载核对过，拿到的文件和当初用的逐文件相同。
 
 - `kit/`、`handoff/`：组包产物，由 `tools/make-kit.sh`、`tools/make-handoff.sh` 生成。
 - `route-b/third_party/`：NVIDIA FreeBSD 驱动包 470.256.02 里需要的 40 个文件，42 MB。其中两个内核二进制是 NVIDIA 的闭源软件，不从这里再分发。克隆后取回来：

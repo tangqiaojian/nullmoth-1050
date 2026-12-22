@@ -83,6 +83,18 @@ xattr -cr .                                          # 浏览器或聊天软件�
 
 `dev/tools/bench/` 里的脚本只能在 Windows 的 Git Bash 下运行，在这台 Mac 上只是留档。
 
+### 如果你是从 GitHub 克隆开始的，而不是拿到了交接包
+
+仓库是 <https://github.com/tangqiaojian/nullmoth-1050>。克隆下来就有这份文档、脚本、补丁和 `docs/` 里的三份说明，但没有组好的 `kit/`，也没有 `reference/` 和 `dev/`。在仓库目录里：
+
+```sh
+bash tools/fetch-nvidia-470.sh          # NVIDIA 的文件从 NVIDIA 自己的站点下载并核对
+bash tools/assemble-kit.sh              # 组出 kit/gp1050-kit：和交接包里的 kit/ 相同，只少两个交叉编译的程序
+bash kit/gp1050-kit/run.sh --build      # 在这台 Mac 上把它们和 kext 编出来（需要 Xcode 命令行工具）
+```
+
+之后从第 4 节第 1 步继续，那里说的 `kit/` 就是 `kit/gp1050-kit`。这三条命令都没有在 Mac 上验证过。`reference/` 里的参考资料都写在公开地址上，第 9 节要用到时再下载，地址和校验值在仓库根目录的 `DOWNLOADS.md`。
+
 ## 3. 事实、推断、假设
 
 ### 3.1 已核实

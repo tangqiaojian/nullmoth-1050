@@ -6,7 +6,9 @@
 # The kit is rebuilt first, so the bundle cannot carry a run.sh older than kit-src/run.sh (tools/make-kit.sh runs
 # the run.sh regression before it builds). The reference material is downloaded data: it is only copied, after each
 # file's checksum is checked against what it was saved with on 2026-12-22. Nothing in it is executed or extracted
-# to disk here.
+# to disk here. Where each download comes from is in DOWNLOADS.md; the two GitHub source archives differ in bytes
+# from the ones that address gives for the commit id (the top folder name is part of the archive), so this script
+# only takes the copies saved on 2026-12-22.
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
