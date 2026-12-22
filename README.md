@@ -60,6 +60,7 @@
 - `kit/gp1050-kit-<日期>.zip`：给那台机器的包；`kit/gp1050-kit/` 是它解压后的样子。
 - `kit-src/`：包的源文件（`run.sh`、`README.txt`）。
 - `handoff/gp1050-handoff-<日期>.zip`：交接包；`handoff/gp1050-handoff/` 是它解压后的样子。`handoff-src/` 是其中 `HANDOFF.md` 和 `README.txt` 的源文件，`tools/make-handoff.sh` 组这个包。
+- `THIRD-PARTY-NOTICES.md`、`licenses/`：仓库里第三方组件的许可声明。
 
 ## 仓库里没有的
 
@@ -70,6 +71,18 @@
 
   它从 NVIDIA 下载整包，核对 `route-b/README.md` 记的校验值，再按 `route-b/third_party.manifest` 逐个核对后放到原处。交叉编译和组包之前都要先做这一步。
 - `tools/make-handoff.sh` 还要用 2026-12-22 下载的参考资料（NullMoth 源码、NVIDIA 开源内核驱动、mx250 原版归档、作者安装包、issue 记录）。脚本开头记着它们的校验值，默认从 `/tmp/nullmoth-src-fA1xVS` 和 `/tmp/mxpkg-dl` 取，可以用环境变量 `GP1050_DOWNLOADS`、`GP1050_MXPKG` 指到别处。
+
+## 从 GitHub 克隆之后（在 Mac 上）
+
+    git clone https://github.com/tangqiaojian/nullmoth-1050.git
+    cd nullmoth-1050
+    bash tools/fetch-nvidia-470.sh            # 取回 NVIDIA 的 40 个文件（见上一节）
+    bash tools/assemble-kit.sh                # 组出 kit/gp1050-kit
+    bash kit/gp1050-kit/run.sh --build        # 用这台 Mac 的 Xcode 命令行工具编出探针、守护进程和 kext
+
+组出来的 `kit/gp1050-kit` 和交接包里的 `kit/` 是同一套文件，只少在 Windows 上交叉编译的两个程序，所以要先 `--build`（没有 Xcode 命令行工具的话先 `xcode-select --install`）。之后和 `kit/README.txt` 写的一样：`bash kit/gp1050-kit/run.sh` 部署，重启，`bash kit/gp1050-kit/run.sh --test --no-t1` 看 T0。
+
+给 AI 助手的说明在 `handoff-src/HANDOFF.md`。它讲的是交接包的目录（`kit/`、`reference/`、`dev/`）；从克隆组出来的只有 `kit/` 这一部分，没有 `reference/` 和 `dev/`。这条路没有在 Mac 上验证过。
 - `docs/findings.md`：调研发现，带源码位置，区分已核实和未核实。
 - `docs/plan.md`：分阶段计划和验收标准。
 - `docs/results.md`：怎么读带回来的报告。
