@@ -1,0 +1,251 @@
+--- a/rm_macos/gp108_rm_host.h
++++ b/rm_macos/gp108_rm_host.h
+@@ -84,6 +84,9 @@
+ extern struct gp108_rm_exports g_rm;
+ nv_state_t *gp108_rm_get_gpu_state(void);
+ nv_state_t *gp108_rm_get_ctl_state(void);
++/* What GP108Bridge.kext read off the card (PCI ids, PMC_BOOT_0, VRAM strap). NULL before the bootstrap. */
++struct GP108DeviceInfo;
++const struct GP108DeviceInfo *gp108_rm_bridge_info(void);
+ 
+ #ifdef __cplusplus
+ }
+--- a/rm_macos/macos_nv_os.c
++++ b/rm_macos/macos_nv_os.c
+@@ -173,6 +173,7 @@
+ 
+ nv_state_t *gp108_rm_get_gpu_state(void) { return &g_gpu_state; }
+ nv_state_t *gp108_rm_get_ctl_state(void) { return &g_ctl_state; }
++const struct GP108DeviceInfo *gp108_rm_bridge_info(void) { return &g_dev_info; }
+ 
+ /* ========================================================================= *
+  * 1. Core OS Memory, String, Time & Thread Primitives                       *
+--- a/rm_macos/gp108_rmd.c
++++ b/rm_macos/gp108_rmd.c
+@@ -11,6 +11,7 @@
+ #include "gp108_rm_host.h"
+ #include "gp108_rm_api_defs.h"
+ #include "gp108_rmd_ipc.h"
++#include "../include/GP108BridgeShared.h"    /* struct GP108DeviceInfo: the bridge's read of the card */
+ #include "../include/GP108TelemetryShared.h"
+ 
+ #include <IOSurface/IOSurface.h>
+@@ -980,6 +981,170 @@
+     return NULL;
+ }
+ 
++/* ---- chip facts ---------------------------------------------------------------------------------------- */
++/* Upstream hard-codes the MX250 here (GP108: 1 GPC, 3 TPCs, 2 GB). A GTX 1050 is a GP107 (3 GPCs, 5 TPCs, 2 or 4 GB), so
++ * each fact is asked for instead; a query this RM refuses leaves the GP108 value in place. The control ids are written
++ * out because this file does not include the SDK control headers. Each one is the same in the 387-era and in the 610
++ * SDK headers, except kCtrlFbGetInfoV2 and kFbIdxHeapSize, which were only checked against 610. */
++enum {
++    kCtrlGrGetInfo     = 0x801104U,   /* NV0080_CTRL_CMD_GR_GET_INFO:      (index, data) list, on the device   */
++    kCtrlGrGetGpcMask  = 0x2080122aU,  /* NV2080_CTRL_CMD_GR_GET_GPC_MASK:  NvU32 gpcMask, on the subdevice     */
++    kCtrlGrGetTpcMask  = 0x2080122bU,  /* NV2080_CTRL_CMD_GR_GET_TPC_MASK:  NvU32 gpcId, NvU32 tpcMask          */
++    kCtrlFbGetInfoV2   = 0x20801303U,  /* NV2080_CTRL_CMD_FB_GET_INFO_V2:   (index, data) list, on the subdevice */
++    kGrIdxSmPerTpc     = 0x20U,        /* NV0080_CTRL_GR_INFO_INDEX_LITTER_NUM_SM_PER_TPC */
++    kGrIdxNumGpcs      = 0x14U,        /* NV0080_CTRL_GR_INFO_INDEX_LITTER_NUM_GPCS */
++    kFbIdxHeapSize     = 0x09U,        /* NV2080_CTRL_FB_INFO_INDEX_HEAP_SIZE */
++};
++
++static unsigned popcount32(NvU32 v)
++{
++    unsigned n = 0;
++    for (; v; v &= v - 1) n++;
++    return n;
++}
++
++/* One GR info entry, or 0 when refused. The list control is tried with the three block sizes an RM of this family
++ * takes (one entry; the 387-era list of 0x38; the 610 list of 0x3f), so a size check does not turn into a missing fact. */
++static NvU32 gr_info(NvHandle hClient, NvHandle hDevice, NvU32 index)
++{
++    static const NvU32 bytes[3] = { 12, 4 + 0x38 * 8, 4 + 0x3f * 8 };
++    NvU32 buf[(4 + 0x3f * 8) / 4];
++    for (unsigned i = 0; i < 3; i++) {
++        memset(buf, 0, sizeof buf);
++        buf[0] = 1;        /* grInfoListSize */
++        buf[1] = index;    /* grInfoList[0].index; grInfoList[0].data is read back in buf[2] */
++        if (rm_control(hClient, hDevice, kCtrlGrGetInfo, buf, bytes[i]) == NV_OK) return buf[2];
++    }
++    return 0;
++}
++
++/* TPCs on every GPC of gpcMask; 0 as soon as one mask is refused or empty. */
++static unsigned tpc_total(NvHandle hClient, NvHandle hSubdev, NvU32 gpcMask)
++{
++    unsigned n = 0;
++    for (NvU32 g = 0; g < 32; g++) {
++        if (!(gpcMask & (1u << g))) continue;
++        NvU32 q[2] = { g, 0 };    /* gpcId, tpcMask */
++        if (rm_control(hClient, hSubdev, kCtrlGrGetTpcMask, q, sizeof q) != NV_OK || !q[1]) return 0;
++        n += popcount32(q[1]);
++    }
++    return n;
++}
++
++/* VRAM in bytes: the bridge's strap read, else the RM's heap size (bytes, or MB when the value is that small: the unit
++ * of kFbIdxHeapSize is not confirmed), else the MX250's. */
++static uint64_t vram_bytes(NvHandle hClient, NvHandle hSubdev)
++{
++    const struct GP108DeviceInfo *bi = gp108_rm_bridge_info();
++    if (bi && bi->vram_bytes_strap >= (256ULL << 20) && !(bi->vram_bytes_strap & ((1ULL << 20) - 1)))
++        return bi->vram_bytes_strap;
++    NvU32 q[3] = { 1, kFbIdxHeapSize, 0 };    /* fbInfoListSize, fbInfoList[0].index, fbInfoList[0].data */
++    if (rm_control(hClient, hSubdev, kCtrlFbGetInfoV2, q, sizeof q) == NV_OK && q[2]) {
++        if (q[2] >= (1ULL << 20)) return q[2];
++        if (q[2] >= 256) return (uint64_t)q[2] << 20;
++    }
++    return 2048ULL << 20;
++}
++
++static const char *chip_name_of(NvU32 chipset)
++{
++    switch (chipset) {
++    case 0x130: return "GP100";
++    case 0x132: return "GP102";
++    case 0x134: return "GP104";
++    case 0x136: return "GP106";
++    case 0x137: return "GP107";
++    case 0x138: return "GP108";
++    default:    return NULL;
++    }
++}
++
++/* TPCs of the mobile GP107 variants, for a card whose masks this RM does not give. NVIDIA's specifications: 5 TPCs is
++ * 640 cores (GTX 1050), 6 is 768 (GTX 1050 Ti). */
++static unsigned gp107_mobile_tpcs(NvU16 device_id)
++{
++    switch (device_id) {
++    case 0x1c8d: case 0x1c91: case 0x1c92: return 5;    /* GTX 1050, also with Max-Q design */
++    case 0x1c8c: case 0x1c8f: return 6;                 /* GTX 1050 Ti, also with Max-Q design */
++    default: return 0;
++    }
++}
++
++/* What NVK is told about the card. Starts from upstream's MX250 values, so on a GP108, or for any fact this RM does
++ * not answer, nothing changes. */
++static void fill_hw_info(struct gp108_nvk_hw_info *hw, nv_state_t *gpu, NvHandle hClient, NvHandle hDevice,
++                         NvHandle hSubdev, uint64_t bar1_sz)
++{
++    memset(hw, 0, sizeof *hw);
++    hw->vendor_id     = gpu->pci_info.vendor_id;
++    hw->device_id     = gpu->pci_info.device_id;
++    hw->subvendor_id  = gpu->subsystem_vendor;
++    hw->subdevice_id  = gpu->subsystem_id;
++    hw->chipset       = 0x138; /* GP108 */
++    hw->revision_id   = 0xa1;
++    hw->pci_bus       = (uint8_t)gpu->pci_info.bus;
++    hw->pci_dev       = (uint8_t)gpu->pci_info.slot;
++    hw->pci_func      = 0;
++    hw->gpc_count     = 1;
++    hw->tpc_count     = 3; /* 3 TPCs = 384 FP32 CUDA Cores */
++    hw->vram_total_B  = (2048ULL << 20);
++    hw->vram_usable_B = (1984ULL << 20);
++    hw->bar1_size_B   = bar1_sz ? bar1_sz : (256ULL << 20);
++    hw->cls_copy      = PASCAL_DMA_COPY_B_CLASS;
++    hw->cls_eng2d     = FERMI_TWOD_A_CLASS;
++    hw->cls_eng3d     = PASCAL_B_CLASS;
++    hw->cls_m2mf      = KEPLER_INLINE_TO_MEMORY_B_CLASS;
++    hw->cls_compute   = PASCAL_COMPUTE_B_CLASS;
++    strlcpy(hw->chip_name, "GP108", sizeof(hw->chip_name));
++    strlcpy(hw->dev_name,  "NVIDIA GeForce MX250", sizeof(hw->dev_name));
++
++    /* what the bridge read off the card */
++    const struct GP108DeviceInfo *bi = gp108_rm_bridge_info();
++    NvU32 boot0 = 0;
++    if (bi) {
++        boot0 = bi->pmc_boot_0;
++        hw->pci_func    = bi->function;
++        hw->revision_id = bi->revision_id;
++        /* nouveau takes the chipset from bits 28:20 of PMC_BOOT_0; upstream's 0x138 for a GP108 is that field */
++        const NvU32 cs = (boot0 >> 20) & 0x1ff;
++        if (cs) hw->chipset = (uint16_t)cs;
++    }
++
++    /* GPCs and TPCs: the masks when the RM has them, else the GPC count from GR info */
++    NvU32 gpcMask = 0;
++    unsigned tp = 0;
++    if (rm_control(hClient, hSubdev, kCtrlGrGetGpcMask, &gpcMask, sizeof gpcMask) == NV_OK && gpcMask) {
++        hw->gpc_count = (uint8_t)popcount32(gpcMask);
++        tp = tpc_total(hClient, hSubdev, gpcMask);
++    } else {
++        gpcMask = 0;
++        const NvU32 g = gr_info(hClient, hDevice, kGrIdxNumGpcs);
++        if (g && g <= 32) hw->gpc_count = (uint8_t)g;
++    }
++    if (tp) {
++        hw->tpc_count = (uint8_t)tp;
++    } else if (hw->chipset != 0x138) {
++        const unsigned t = gp107_mobile_tpcs(hw->device_id);
++        if (t) hw->tpc_count = (uint8_t)t;
++    }
++
++    hw->vram_total_B  = vram_bytes(hClient, hSubdev);
++    hw->vram_usable_B = hw->vram_total_B > (64ULL << 20) ? hw->vram_total_B - (64ULL << 20) : hw->vram_total_B;
++
++    const char *cn = chip_name_of(hw->chipset);
++    if (cn) strlcpy(hw->chip_name, cn, sizeof(hw->chip_name));
++    const char *dn = g_rm.rm_get_device_name
++        ? g_rm.rm_get_device_name(hw->device_id, hw->subvendor_id, hw->subdevice_id) : NULL;
++    if (dn && dn[0]) strlcpy(hw->dev_name, dn, sizeof(hw->dev_name));
++
++    fprintf(stderr, "[gp108-rmd] chip: PMC_BOOT_0 0x%08x -> %s (chipset 0x%03x), GPC mask 0x%x -> %u GPC, %u TPC "
++            "(SMs per TPC %u), VRAM %llu MB, BAR1 %llu MB, \"%s\" %04x:%04x rev %02x\n",
++            boot0, hw->chip_name, hw->chipset, gpcMask, hw->gpc_count, hw->tpc_count,
++            gr_info(hClient, hDevice, kGrIdxSmPerTpc),
++            (unsigned long long)(hw->vram_total_B >> 20), (unsigned long long)(hw->bar1_size_B >> 20),
++            hw->dev_name, hw->vendor_id, hw->device_id, hw->revision_id);
++}
++
+ static void on_sigterm(int sig)
+ {
+     (void)sig;
+@@ -1050,11 +1215,13 @@
+     struct { NvU32 flags, duration; } bp = { 0x12U, 0xffffffffU };
+     rm_control(g_mon_client, g_mon_subdev, NV2080_CTRL_CMD_PERF_BOOST_ID, &bp, sizeof(bp));
+ 
+-    /* Unlock GPU Boost 3.0 VF curve above RATED_TDP (1296 MHz -> 1582+ MHz) */
++    /* Unlock GPU Boost 3.0 VF curve above RATED_TDP (1296 MHz -> 1582+ MHz). Upstream does this unconditionally; here it
++     * takes GP108_TDP_EXCEED=1, so a first run on a laptop nobody has tried stays inside the card's rated power limit. */
+     struct { NvU32 client, input; } tdp_ctrl = { 2U /* GLOBAL */, 1U /* FORCE_EXCEED */ };
+-    NvU32 st_tdp = rm_control(g_mon_client, g_mon_subdev, 0x2080206fU, &tdp_ctrl, sizeof(tdp_ctrl));
+-    fprintf(stderr, "[gp108-rmd] RATED_TDP FORCE_EXCEED: st=0x%x  THERM[0x100..0x170]=%08x %08x %08x %08x %08x %08x\n",
+-            st_tdp,
++    NvU32 st_tdp = getenv("GP108_TDP_EXCEED")
++        ? rm_control(g_mon_client, g_mon_subdev, 0x2080206fU, &tdp_ctrl, sizeof(tdp_ctrl)) : 0xffffffffU;
++    fprintf(stderr, "[gp108-rmd] RATED_TDP FORCE_EXCEED: st=0x%x%s  THERM[0x100..0x170]=%08x %08x %08x %08x %08x %08x\n",
++            st_tdp, getenv("GP108_TDP_EXCEED") ? "" : " (skipped: GP108_TDP_EXCEED not set)",
+             g_bar0_mmio ? g_bar0_mmio[0x20100/4] : 0,
+             g_bar0_mmio ? g_bar0_mmio[0x20110/4] : 0,
+             g_bar0_mmio ? g_bar0_mmio[0x20130/4] : 0,
+@@ -1065,28 +1232,7 @@
+     uint64_t bar1_sz = 0;
+     gp108_rm_bar_va(1, &bar1_sz, NULL);
+ 
+-    memset(&g_hw_info, 0, sizeof(g_hw_info));
+-    g_hw_info.vendor_id     = gpu->pci_info.vendor_id;
+-    g_hw_info.device_id     = gpu->pci_info.device_id;
+-    g_hw_info.subvendor_id  = gpu->subsystem_vendor;
+-    g_hw_info.subdevice_id  = gpu->subsystem_id;
+-    g_hw_info.chipset       = 0x138; /* GP108 */
+-    g_hw_info.revision_id   = 0xa1;
+-    g_hw_info.pci_bus       = (uint8_t)gpu->pci_info.bus;
+-    g_hw_info.pci_dev       = (uint8_t)gpu->pci_info.slot;
+-    g_hw_info.pci_func      = 0;
+-    g_hw_info.gpc_count     = 1;
+-    g_hw_info.tpc_count     = 3; /* 3 TPCs = 384 FP32 CUDA Cores */
+-    g_hw_info.vram_total_B  = (2048ULL << 20);
+-    g_hw_info.vram_usable_B = (1984ULL << 20);
+-    g_hw_info.bar1_size_B   = bar1_sz ? bar1_sz : (256ULL << 20);
+-    g_hw_info.cls_copy      = PASCAL_DMA_COPY_B_CLASS;
+-    g_hw_info.cls_eng2d     = FERMI_TWOD_A_CLASS;
+-    g_hw_info.cls_eng3d     = PASCAL_B_CLASS;
+-    g_hw_info.cls_m2mf      = KEPLER_INLINE_TO_MEMORY_B_CLASS;
+-    g_hw_info.cls_compute   = PASCAL_COMPUTE_B_CLASS;
+-    strlcpy(g_hw_info.chip_name, "GP108", sizeof(g_hw_info.chip_name));
+-    strlcpy(g_hw_info.dev_name,  "NVIDIA GeForce MX250", sizeof(g_hw_info.dev_name));
++    fill_hw_info(&g_hw_info, gpu, g_mon_client, g_mon_device, g_mon_subdev, bar1_sz);
+ 
+     g_tpage = gp108_telemetry_map(1);
+     refresh_telemetry_locked();

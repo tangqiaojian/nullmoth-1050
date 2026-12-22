@@ -1,0 +1,49 @@
+# Builds the userspace half of mx250-macos-driver v2.0.0 for a GTX 1050 (GP107):
+#   build-rmd/gp108-rmd            the RM host daemon (loads NVIDIA's nv-kernel.o in user space)
+#   build-rmd/libgp108_rm_bridge.a the client library NVK's macOS backend links against
+#
+# The upstream repository has no build script for these. This one was written from the sources' #include lines on a
+# Windows machine. Every source below compiles with no diagnostics against the macOS 15.5 SDK with a cross clang, and the
+# client library is linked into a macOS x86_64 executable the same way; it has not been linked with Apple's ld or run.
+#
+# Run it from a patched checkout of the repository:
+#   cd <mx250-macos-driver>
+#   make -f <this folder>/Makefile.rmd NVFW=<route-b/third_party/nv_rm_freebsd>
+
+SDK      := $(shell xcrun --show-sdk-path)
+CC       ?= cc
+TARGET   := x86_64-apple-macos15.5
+NVFW     ?= ../third_party/nv_rm_freebsd     # NVIDIA-FreeBSD-x86_64-470.256.02: nv-kernel.o and its headers
+
+CFLAGS   := -std=gnu11 -target $(TARGET) -isysroot $(SDK) -O2 -g -Wall -Wextra \
+            -Iinclude -Irm_macos -Irm_macos/sdk_inc \
+            -I$(NVFW)/src/nvidia -I$(NVFW)/src/common/inc -I$(NVFW)/src/nvidia-modeset
+# The loader maps NVIDIA's RM image below 2 GiB (elf64_rm_loader.c: "reserve 64 MiB in <2 GiB VA space"), and macOS keeps
+# everything below 4 GiB out of reach for a default PIE executable. A small page zero and a fixed, low image base are what
+# leave that space mappable.
+LDFLAGS  := -target $(TARGET) -isysroot $(SDK) -no_pie -Wl,-pagezero_size,0x1000
+LIBS     := -framework IOKit -framework CoreFoundation -framework IOSurface -lpthread -lm
+
+BUILD    := build-rmd
+RMD      := $(BUILD)/gp108-rmd
+RMD_SRCS := rm_macos/elf64_rm_loader.c rm_macos/macos_nv_os.c rm_macos/gp108_rmd.c
+LIB      := $(BUILD)/libgp108_rm_bridge.a
+LIB_SRCS := rm_macos/gp108_nvk_bridge_rm.c
+HEADERS  := rm_macos/gp108_rm_host.h rm_macos/gp108_rm_api_defs.h rm_macos/gp108_rmd_ipc.h \
+            include/GP108BridgeShared.h include/GP108TelemetryShared.h nvkm_macos/gp108_nvk_bridge.h
+
+.PHONY: all clean
+all: $(RMD) $(LIB)
+
+$(BUILD):
+	mkdir -p $@
+
+$(RMD): $(RMD_SRCS) $(HEADERS) | $(BUILD)
+	$(CC) $(CFLAGS) $(RMD_SRCS) $(LDFLAGS) $(LIBS) -o $@
+
+$(LIB): $(LIB_SRCS) $(HEADERS) | $(BUILD)
+	$(CC) $(CFLAGS) -c $(LIB_SRCS) -o $(BUILD)/gp108_nvk_bridge_rm.o
+	libtool -static -no_warning_for_no_symbols -o $@ $(BUILD)/gp108_nvk_bridge_rm.o
+
+clean:
+	rm -rf $(BUILD)

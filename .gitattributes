@@ -1,0 +1,3 @@
+# Files go to a Mac byte for byte and are checked for carriage returns before they are packaged, so git must not
+# touch line endings in either direction. route-b/upstream/ is also a snapshot that has to stay byte-identical.
+* -text

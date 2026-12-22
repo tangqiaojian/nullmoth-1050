@@ -1,0 +1,11 @@
+# Build outputs, written by tools/make-kit.sh and tools/make-handoff.sh
+/kit/
+/handoff/
+
+# NVIDIA's FreeBSD driver package (proprietary, 42 MB); tools/fetch-nvidia-470.sh puts it back
+/route-b/third_party/
+
+# macOS metadata, and what a "command > nul" leaves on Windows
+._*
+.DS_Store
+nul
